@@ -11,8 +11,10 @@
 # Jobs: one JSON object per line, keys as serve/sglang_client.py (prompt, out, image, seconds, seed, height, width).
 # How the weights are placed is chosen from the GPU's memory: >= 90 GB (GH200, see below),
 # >= 40 GB (A6000) keeps 20 of its 50 layers there and streams the rest, smaller (24 GB) streams them all (untested).
-# Needs: env_sglang (uv), env_tools (pixi: ffmpeg, ninja, nvcc 13), MiniMax-H3 FL2VA/ weights in $HF_HOME, the LoRA in
-# $MINIMAX_H3_STORAGE/loras/ for fast. See serve/README.md. Logs: <jobs>.server.log, <jobs>.client.log.
+# Runs inside the minimax-h3-sglang pixi environment of Demo-ICL-RFMs (its pyproject.toml: sglang, ffmpeg, ninja and
+# the CUDA 13 toolkit): pixi run -e minimax-h3-sglang generate <quality|fast> <jobs.jsonl>. Needs the MiniMax-H3
+# FL2VA/ weights in $HF_HOME and, for fast, the LoRA in $MINIMAX_H3_STORAGE/loras/. See serve/README.md.
+# Logs: <jobs>.server.log, <jobs>.client.log.
 # The server's own warmup (a 1344x768 request) is off (--warmup-mode off): the first job warms the kernels up instead.
 # SGLANG_EXTRA_FLAGS adds `sglang serve` flags.
 set -uo pipefail
@@ -20,8 +22,8 @@ mode=$1; jobs=$(realpath "$2")
 repo=$(cd "$(dirname "$0")/.." && pwd)
 cd "$repo"
 : "${HF_HOME:?set HF_HOME (in Demo-ICL-RFMs: source load_env.sh)}"
-tools="$repo/env_tools/.pixi/envs/default"
-export PATH="$tools/bin:$PATH" CUDA_HOME="$tools"
+tools=${CONDA_PREFIX:?run this inside the minimax-h3-sglang pixi environment}
+export CUDA_HOME="$tools"
 export CPATH="$tools/targets/$(uname -m | sed 's/aarch64/sbsa/')-linux/include" LIBRARY_PATH="$tools/targets/$(uname -m | sed 's/aarch64/sbsa/')-linux/lib:$tools/lib"
 # Miyabi's login environment sets CC/CXX to NVIDIA HPC SDK's nvc/nvc++, which reject gcc flags in SGLang/Triton's JIT
 # builds ("nvc-Error-Unknown switch: -Wno-psabi"); use the system gcc everywhere.
@@ -65,10 +67,10 @@ case $mode in
   *) echo "mode must be quality or fast"; exit 1 ;;
 esac
 
-port=$(env_sglang/.venv/bin/python -c "import socket; s = socket.socket(); s.bind(('127.0.0.1', 0)); print(s.getsockname()[1])")
+port=$(python -c "import socket; s = socket.socket(); s.bind(('127.0.0.1', 0)); print(s.getsockname()[1])")
 echo "$(date '+%F %T') $mode on GPU $gpu (${mem} MiB), port $port: $place $flags" | tee "$log.client.log"
 t0=$(date +%s)
-env_sglang/.venv/bin/sglang serve --model-path MiniMaxAI/MiniMax-H3 --model-variant fl2va --host 127.0.0.1 --port "$port" \
+sglang serve --model-path MiniMaxAI/MiniMax-H3 --model-variant fl2va --host 127.0.0.1 --port "$port" \
   --enable-torch-compile false --warmup-mode off $place $flags ${SGLANG_EXTRA_FLAGS:-} > "$log.server.log" 2>&1 &
 pid=$!
 until curl -sf "http://127.0.0.1:$port/v1/models" > /dev/null 2>&1; do
@@ -76,7 +78,7 @@ until curl -sf "http://127.0.0.1:$port/v1/models" > /dev/null 2>&1; do
   sleep 5
 done
 echo "server ready after $(( $(date +%s) - t0 )) s" | tee -a "$log.client.log"
-env_sglang/.venv/bin/python serve/sglang_client.py "$jobs" "$port" "$steps" --stats "$log.stats.jsonl" 2>&1 | tee -a "$log.client.log"
+python serve/sglang_client.py "$jobs" "$port" "$steps" --stats "$log.stats.jsonl" 2>&1 | tee -a "$log.client.log"
 rc=${PIPESTATUS[0]}
 kill $pid; sleep 10; kill -9 $pid 2>/dev/null
 echo "done rc=$rc" | tee -a "$log.client.log"
